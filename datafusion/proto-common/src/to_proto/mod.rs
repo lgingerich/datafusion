@@ -927,6 +927,7 @@ impl TryFrom<&ParquetOptions> for protobuf::ParquetOptions {
             metadata_size_hint_opt: value.metadata_size_hint.map(|v| protobuf::parquet_options::MetadataSizeHintOpt::MetadataSizeHint(v as u64)),
             pushdown_filters: value.pushdown_filters,
             reorder_filters: value.reorder_filters,
+            encoded_pushdown: value.encoded_pushdown,
             force_filter_selections: value.force_filter_selections,
             enable_exact_reverse_scan: value.enable_exact_reverse_scan,
             data_pagesize_limit: value.data_pagesize_limit as u64,

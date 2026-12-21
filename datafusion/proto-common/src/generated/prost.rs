@@ -834,6 +834,9 @@ pub struct ParquetOptions {
     /// default = false
     #[prost(bool, tag = "6")]
     pub reorder_filters: bool,
+    /// default = true
+    #[prost(bool, tag = "43")]
+    pub encoded_pushdown: bool,
     /// default = false
     #[prost(bool, tag = "34")]
     pub force_filter_selections: bool,

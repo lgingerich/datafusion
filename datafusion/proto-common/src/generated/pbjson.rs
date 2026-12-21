@@ -6482,6 +6482,9 @@ impl serde::Serialize for ParquetOptions {
         if self.reorder_filters {
             len += 1;
         }
+        if self.encoded_pushdown {
+            len += 1;
+        }
         if self.force_filter_selections {
             len += 1;
         }
@@ -6602,6 +6605,9 @@ impl serde::Serialize for ParquetOptions {
         }
         if self.reorder_filters {
             struct_ser.serialize_field("reorderFilters", &self.reorder_filters)?;
+        }
+        if self.encoded_pushdown {
+            struct_ser.serialize_field("encodedPushdown", &self.encoded_pushdown)?;
         }
         if self.force_filter_selections {
             struct_ser.serialize_field("forceFilterSelections", &self.force_filter_selections)?;
@@ -6807,6 +6813,8 @@ impl<'de> serde::Deserialize<'de> for ParquetOptions {
             "pushdownFilters",
             "reorder_filters",
             "reorderFilters",
+            "encoded_pushdown",
+            "encodedPushdown",
             "force_filter_selections",
             "forceFilterSelections",
             "enable_exact_reverse_scan",
@@ -6884,6 +6892,7 @@ impl<'de> serde::Deserialize<'de> for ParquetOptions {
             SkipMetadata,
             PushdownFilters,
             ReorderFilters,
+            EncodedPushdown,
             ForceFilterSelections,
             EnableExactReverseScan,
             DataPagesizeLimit,
@@ -6945,6 +6954,7 @@ impl<'de> serde::Deserialize<'de> for ParquetOptions {
                             "skipMetadata" | "skip_metadata" => Ok(GeneratedField::SkipMetadata),
                             "pushdownFilters" | "pushdown_filters" => Ok(GeneratedField::PushdownFilters),
                             "reorderFilters" | "reorder_filters" => Ok(GeneratedField::ReorderFilters),
+                            "encodedPushdown" | "encoded_pushdown" => Ok(GeneratedField::EncodedPushdown),
                             "forceFilterSelections" | "force_filter_selections" => Ok(GeneratedField::ForceFilterSelections),
                             "enableExactReverseScan" | "enable_exact_reverse_scan" => Ok(GeneratedField::EnableExactReverseScan),
                             "dataPagesizeLimit" | "data_pagesize_limit" => Ok(GeneratedField::DataPagesizeLimit),
@@ -7004,6 +7014,7 @@ impl<'de> serde::Deserialize<'de> for ParquetOptions {
                 let mut skip_metadata__ = None;
                 let mut pushdown_filters__ = None;
                 let mut reorder_filters__ = None;
+                let mut encoded_pushdown__ = None;
                 let mut force_filter_selections__ = None;
                 let mut enable_exact_reverse_scan__ = None;
                 let mut data_pagesize_limit__ = None;
@@ -7070,6 +7081,12 @@ impl<'de> serde::Deserialize<'de> for ParquetOptions {
                                 return Err(serde::de::Error::duplicate_field("reorderFilters"));
                             }
                             reorder_filters__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::EncodedPushdown => {
+                            if encoded_pushdown__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("encodedPushdown"));
+                            }
+                            encoded_pushdown__ = Some(map_.next_value()?);
                         }
                         GeneratedField::ForceFilterSelections => {
                             if force_filter_selections__.is_some() {
@@ -7305,6 +7322,7 @@ impl<'de> serde::Deserialize<'de> for ParquetOptions {
                     skip_metadata: skip_metadata__.unwrap_or_default(),
                     pushdown_filters: pushdown_filters__.unwrap_or_default(),
                     reorder_filters: reorder_filters__.unwrap_or_default(),
+                    encoded_pushdown: encoded_pushdown__.unwrap_or_default(),
                     force_filter_selections: force_filter_selections__.unwrap_or_default(),
                     enable_exact_reverse_scan: enable_exact_reverse_scan__.unwrap_or_default(),
                     data_pagesize_limit: data_pagesize_limit__.unwrap_or_default(),

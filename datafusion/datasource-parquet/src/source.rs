@@ -459,6 +459,20 @@ impl ParquetSource {
         self.table_parquet_options.global.reorder_filters
     }
 
+    /// If true, string/binary filter expressions that can be evaluated
+    /// directly on compressed Parquet pages (e.g., `FRSE` / `FSST` / `ONPAIR`
+    /// encodings) are pushed down to the compressed-domain evaluator when
+    /// `pushdown_filters` is enabled. Defaults to true.
+    pub fn with_encoded_pushdown(mut self, encoded_pushdown: bool) -> Self {
+        self.table_parquet_options.global.encoded_pushdown = encoded_pushdown;
+        self
+    }
+
+    /// Return the value described in [`Self::with_encoded_pushdown`]
+    fn encoded_pushdown(&self) -> bool {
+        self.table_parquet_options.global.encoded_pushdown
+    }
+
     /// Return the value of [`datafusion_common::config::ParquetOptions::force_filter_selections`]
     fn force_filter_selections(&self) -> bool {
         self.table_parquet_options.global.force_filter_selections
@@ -634,6 +648,7 @@ impl FileSource for ParquetSource {
             schema_provider: self.schema_provider.clone(),
             pushdown_filters: self.pushdown_filters(),
             reorder_filters: self.reorder_filters(),
+            encoded_pushdown: self.encoded_pushdown(),
             force_filter_selections: self.force_filter_selections(),
             enable_page_index: self.enable_page_index(),
             enable_bloom_filter: self.bloom_filter_on_read(),

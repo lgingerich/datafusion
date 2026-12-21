@@ -1361,6 +1361,12 @@ config_namespace! {
         /// the filters are applied in the same order as written in the query
         pub reorder_filters: bool, default = false
 
+        /// (reading) If true, string/binary filter expressions that can be evaluated
+        /// directly on compressed Parquet pages (e.g., `FRSE` / `FSST` / `ONPAIR`
+        /// encodings) are pushed down to the compressed-domain evaluator when
+        /// `pushdown_filters` is enabled.
+        pub encoded_pushdown: bool, default = true
+
         /// (reading) Force the use of RowSelections for filter results, when
         /// pushdown_filters is enabled. If false, the reader will automatically
         /// choose between a RowSelection and a Bitmap based on the number and

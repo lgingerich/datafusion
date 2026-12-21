@@ -225,6 +225,7 @@ impl ParquetOptions {
             metadata_size_hint: _,
             pushdown_filters: _,
             reorder_filters: _,
+            encoded_pushdown: _,
             force_filter_selections: _, // not used for writer props
             enable_exact_reverse_scan: _, // not used for writer props
             allow_single_file_parallelism: _,
@@ -391,6 +392,7 @@ mod tests {
             metadata_size_hint: defaults.metadata_size_hint,
             pushdown_filters: defaults.pushdown_filters,
             reorder_filters: defaults.reorder_filters,
+            encoded_pushdown: defaults.encoded_pushdown,
             force_filter_selections: defaults.force_filter_selections,
             enable_exact_reverse_scan: defaults.enable_exact_reverse_scan,
             allow_single_file_parallelism: defaults.allow_single_file_parallelism,
@@ -523,6 +525,7 @@ mod tests {
                 metadata_size_hint: global_options_defaults.metadata_size_hint,
                 pushdown_filters: global_options_defaults.pushdown_filters,
                 reorder_filters: global_options_defaults.reorder_filters,
+                encoded_pushdown: global_options_defaults.encoded_pushdown,
                 force_filter_selections: global_options_defaults.force_filter_selections,
                 enable_exact_reverse_scan: global_options_defaults
                     .enable_exact_reverse_scan,

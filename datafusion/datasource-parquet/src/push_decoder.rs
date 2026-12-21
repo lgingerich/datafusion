@@ -346,6 +346,7 @@ pub(crate) struct RowFilterContext {
     /// mask already resolved. Shared across the file's row groups.
     pub(crate) prebuilt: PrebuiltRowFilterCandidateList,
     pub(crate) reorder_predicates: bool,
+    pub(crate) encoded_pushdown: bool,
     pub(crate) file_metrics: ParquetFileMetrics,
     pub(crate) max_predicate_cache_size: Option<usize>,
 }
@@ -359,6 +360,7 @@ impl RowFilterContext {
         physical_file_schema: &SchemaRef,
         file_metadata: &Arc<ParquetMetaData>,
         reorder_predicates: bool,
+        encoded_pushdown: bool,
         file_metrics: ParquetFileMetrics,
         max_predicate_cache_size: Option<usize>,
     ) -> Option<Self> {
@@ -370,6 +372,7 @@ impl RowFilterContext {
             Ok(Some(prebuilt)) => Some(Self {
                 prebuilt: PrebuiltRowFilterCandidateList::new(prebuilt),
                 reorder_predicates,
+                encoded_pushdown,
                 file_metrics,
                 max_predicate_cache_size,
             }),
@@ -399,6 +402,7 @@ impl RowFilterContext {
         row_filter_from_prebuilt(
             self.prebuilt.as_slice(),
             self.reorder_predicates,
+            self.encoded_pushdown,
             &self.file_metrics,
         )
     }

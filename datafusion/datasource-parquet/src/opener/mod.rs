@@ -258,6 +258,9 @@ pub(super) struct ParquetMorselizer {
     pub pushdown_filters: bool,
     /// Should the filters be reordered to optimize the scan?
     pub reorder_filters: bool,
+    /// Should eligible string/binary filters be pushed down to compressed-domain
+    /// Parquet page evaluation (e.g., `FRSE` / `FSST` / `ONPAIR`)?
+    pub encoded_pushdown: bool,
     /// Should we force the reader to use RowSelections for filtering
     pub force_filter_selections: bool,
     /// Should the page index be read from parquet files, if present, to skip
@@ -462,6 +465,7 @@ struct PreparedParquetOpen {
     /// requested.
     virtual_state: Option<Arc<VirtualColumnsState>>,
     reorder_predicates: bool,
+    encoded_pushdown: bool,
     pushdown_filters: bool,
     force_filter_selections: bool,
     enable_page_index: bool,
@@ -573,6 +577,7 @@ impl DecoderReadPlans {
                 &prepared.physical_file_schema,
                 metadata.metadata(),
                 prepared.reorder_predicates,
+                prepared.encoded_pushdown,
                 prepared.file_metrics.clone(),
                 prepared.max_predicate_cache_size,
             )
@@ -1005,6 +1010,7 @@ impl ParquetMorselizer {
             predicate,
             virtual_state: self.virtual_state.as_ref().map(Arc::clone),
             reorder_predicates: self.reorder_filters,
+            encoded_pushdown: self.encoded_pushdown,
             pushdown_filters: self.pushdown_filters,
             force_filter_selections: self.force_filter_selections,
             enable_page_index: self.enable_page_index,
@@ -2284,6 +2290,7 @@ mod test {
         parquet_file_reader_factory: Option<Arc<dyn ParquetFileReaderFactory>>,
         pushdown_filters: bool,
         reorder_filters: bool,
+        encoded_pushdown: bool,
         force_filter_selections: bool,
         enable_page_index: bool,
         enable_bloom_filter: bool,
@@ -2507,6 +2514,7 @@ mod test {
                 parquet_file_reader_factory: None,
                 pushdown_filters: false,
                 reorder_filters: false,
+                encoded_pushdown: true,
                 force_filter_selections: false,
                 enable_page_index: false,
                 enable_bloom_filter: false,
@@ -2589,6 +2597,13 @@ mod test {
         /// Enable filter reordering.
         fn with_reorder_filters(mut self, enable: bool) -> Self {
             self.reorder_filters = enable;
+            self
+        }
+
+        /// Enable or disable compressed-domain predicate pushdown.
+        #[expect(dead_code)]
+        fn with_encoded_pushdown(mut self, enable: bool) -> Self {
+            self.encoded_pushdown = enable;
             self
         }
 
@@ -2735,6 +2750,7 @@ mod test {
                 schema_provider: None,
                 pushdown_filters: self.pushdown_filters,
                 reorder_filters: self.reorder_filters,
+                encoded_pushdown: self.encoded_pushdown,
                 force_filter_selections: self.force_filter_selections,
                 enable_page_index: self.enable_page_index,
                 enable_bloom_filter: self.enable_bloom_filter,

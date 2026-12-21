@@ -59,14 +59,21 @@ use arrow::datatypes::{Schema, SchemaRef};
 use arrow::error::{ArrowError, Result as ArrowResult};
 use arrow::record_batch::RecordBatch;
 use parquet::arrow::ProjectionMask;
-use parquet::arrow::arrow_reader::{ArrowPredicate, RowFilter};
+use parquet::arrow::arrow_reader::{
+    ArrowPredicate, CompressedStringPredicate, RowFilter,
+};
 use parquet::file::metadata::ParquetMetaData;
 
-use datafusion_common::Result;
 use datafusion_common::cast::as_boolean_array;
 use datafusion_common::tree_node::TreeNode;
+use datafusion_common::{Result, ScalarValue};
+use datafusion_expr::Operator;
+use datafusion_physical_expr::expressions::{
+    BinaryExpr, CastExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, LikeExpr,
+    Literal, NotExpr,
+};
 use datafusion_physical_expr::utils::reassign_expr_columns;
-use datafusion_physical_expr::{PhysicalExpr, split_conjunction};
+use datafusion_physical_expr::{PhysicalExpr, ScalarFunctionExpr, split_conjunction};
 
 use datafusion_physical_plan::metrics;
 
@@ -99,6 +106,8 @@ pub(crate) struct DatafusionArrowPredicate {
     /// Path to the leaf columns in the parquet schema required to evaluate the
     /// expression
     projection_mask: ProjectionMask,
+    /// Optional lowered compressed-domain string predicate for encoded pushdown.
+    compressed_predicate: Option<CompressedStringPredicate>,
     /// how many rows were filtered out by this predicate
     rows_pruned: metrics::Count,
     /// how many rows passed this predicate
@@ -122,10 +131,15 @@ impl DatafusionArrowPredicate {
     ) -> Result<Self> {
         let physical_expr =
             reassign_expr_columns(candidate.expr, &candidate.read_plan.projected_schema)?;
+        let compressed_predicate = lower_compressed_string_predicate(
+            &physical_expr,
+            &candidate.read_plan.projected_schema,
+        );
 
         Ok(Self {
             physical_expr,
             projection_mask: candidate.read_plan.projection_mask,
+            compressed_predicate,
             rows_pruned,
             rows_matched,
             time,
@@ -136,6 +150,10 @@ impl DatafusionArrowPredicate {
 impl ArrowPredicate for DatafusionArrowPredicate {
     fn projection(&self) -> &ProjectionMask {
         &self.projection_mask
+    }
+
+    fn compressed_string_predicate(&self) -> Option<&CompressedStringPredicate> {
+        self.compressed_predicate.as_ref()
     }
 
     fn evaluate(&mut self, batch: RecordBatch) -> ArrowResult<BooleanArray> {
@@ -163,6 +181,262 @@ impl ArrowPredicate for DatafusionArrowPredicate {
                 ))
             })
     }
+}
+
+fn is_utf8_type(dt: &arrow::datatypes::DataType) -> bool {
+    matches!(
+        dt,
+        arrow::datatypes::DataType::Utf8
+            | arrow::datatypes::DataType::LargeUtf8
+            | arrow::datatypes::DataType::Utf8View
+    )
+}
+
+fn is_binary_type(dt: &arrow::datatypes::DataType) -> bool {
+    matches!(
+        dt,
+        arrow::datatypes::DataType::Binary
+            | arrow::datatypes::DataType::LargeBinary
+            | arrow::datatypes::DataType::BinaryView
+    )
+}
+
+fn is_lossless_string_cast(
+    from: &arrow::datatypes::DataType,
+    to: &arrow::datatypes::DataType,
+) -> bool {
+    (is_utf8_type(from) && (is_utf8_type(to) || is_binary_type(to)))
+        || (is_binary_type(from) && is_binary_type(to))
+}
+
+/// Returns the resolved Arrow `DataType` if `expr` is a direct reference to a
+/// flat string or binary column in `projected_schema` (optionally wrapped in
+/// lossless, infallible string/binary casts).
+fn resolve_string_column_type<'a>(
+    expr: &'a Arc<dyn PhysicalExpr>,
+    projected_schema: &'a Schema,
+) -> Option<&'a arrow::datatypes::DataType> {
+    if let Some(col) = expr.downcast_ref::<Column>() {
+        let field = projected_schema.fields().get(col.index())?;
+        if field.name() != col.name() {
+            return None;
+        }
+        let dt = field.data_type();
+        return (is_utf8_type(dt) || is_binary_type(dt)).then_some(dt);
+    }
+    if let Some(cast) = expr.downcast_ref::<CastExpr>() {
+        let inner_dt = resolve_string_column_type(cast.expr(), projected_schema)?;
+        let target_dt = cast.cast_type();
+        if is_lossless_string_cast(inner_dt, target_dt) {
+            return Some(target_dt);
+        }
+    }
+    None
+}
+
+fn is_column_ref(expr: &Arc<dyn PhysicalExpr>, projected_schema: &Schema) -> bool {
+    resolve_string_column_type(expr, projected_schema).is_some()
+}
+
+fn extract_string_bytes(expr: &Arc<dyn PhysicalExpr>) -> Option<Vec<u8>> {
+    let lit = expr.downcast_ref::<Literal>()?;
+    match lit.value() {
+        ScalarValue::Utf8(Some(s))
+        | ScalarValue::LargeUtf8(Some(s))
+        | ScalarValue::Utf8View(Some(s)) => Some(s.as_bytes().to_vec()),
+        ScalarValue::Binary(Some(b))
+        | ScalarValue::LargeBinary(Some(b))
+        | ScalarValue::BinaryView(Some(b)) => Some(b.clone()),
+        _ => None,
+    }
+}
+
+fn negate_compressed_predicate(
+    pred: CompressedStringPredicate,
+) -> Option<CompressedStringPredicate> {
+    match pred {
+        CompressedStringPredicate::Eq(v) => Some(CompressedStringPredicate::Ne(v)),
+        CompressedStringPredicate::Ne(v) => Some(CompressedStringPredicate::Eq(v)),
+        CompressedStringPredicate::Lt(v) => Some(CompressedStringPredicate::Ge(v)),
+        CompressedStringPredicate::Le(v) => Some(CompressedStringPredicate::Gt(v)),
+        CompressedStringPredicate::Gt(v) => Some(CompressedStringPredicate::Le(v)),
+        CompressedStringPredicate::Ge(v) => Some(CompressedStringPredicate::Lt(v)),
+        CompressedStringPredicate::In { values, negated } => {
+            if values.is_empty() {
+                return None;
+            }
+            Some(CompressedStringPredicate::In {
+                values,
+                negated: !negated,
+            })
+        }
+        CompressedStringPredicate::Like {
+            pattern,
+            case_insensitive,
+            negated,
+        } => Some(CompressedStringPredicate::Like {
+            pattern,
+            case_insensitive,
+            negated: !negated,
+        }),
+        CompressedStringPredicate::Contains {
+            needle,
+            case_insensitive,
+            negated,
+        } => Some(CompressedStringPredicate::Contains {
+            needle,
+            case_insensitive,
+            negated: !negated,
+        }),
+        CompressedStringPredicate::IsNull => Some(CompressedStringPredicate::IsNotNull),
+        CompressedStringPredicate::IsNotNull => Some(CompressedStringPredicate::IsNull),
+    }
+}
+
+/// Lower a single-column DataFusion [`PhysicalExpr`] into a [`CompressedStringPredicate`]
+/// for direct compressed-domain evaluation on `FRSE` / `FSST` / `ONPAIR` Parquet pages.
+fn lower_compressed_string_predicate(
+    expr: &Arc<dyn PhysicalExpr>,
+    projected_schema: &Schema,
+) -> Option<CompressedStringPredicate> {
+    if let Some(not_expr) = expr.downcast_ref::<NotExpr>() {
+        return lower_compressed_string_predicate(not_expr.arg(), projected_schema)
+            .and_then(negate_compressed_predicate);
+    }
+
+    if let Some(is_null) = expr.downcast_ref::<IsNullExpr>() {
+        return is_column_ref(is_null.arg(), projected_schema)
+            .then_some(CompressedStringPredicate::IsNull);
+    }
+
+    if let Some(is_not_null) = expr.downcast_ref::<IsNotNullExpr>() {
+        return is_column_ref(is_not_null.arg(), projected_schema)
+            .then_some(CompressedStringPredicate::IsNotNull);
+    }
+
+    if let Some(like) = expr.downcast_ref::<LikeExpr>() {
+        if !is_column_ref(like.expr(), projected_schema) {
+            return None;
+        }
+        let pattern = extract_string_bytes(like.pattern())?;
+        return Some(CompressedStringPredicate::Like {
+            pattern,
+            case_insensitive: like.case_insensitive(),
+            negated: like.negated(),
+        });
+    }
+
+    if let Some(in_list) = expr.downcast_ref::<InListExpr>() {
+        if !is_column_ref(in_list.expr(), projected_schema) || in_list.list().is_empty() {
+            return None;
+        }
+        let mut values = Vec::with_capacity(in_list.list().len());
+        for item in in_list.list() {
+            // If any item is NULL or non-string, bail out so SQL 3-valued NOT IN semantics stay exact.
+            values.push(extract_string_bytes(item)?);
+        }
+        return Some(CompressedStringPredicate::In {
+            values,
+            negated: in_list.negated(),
+        });
+    }
+
+    if let Some(bin) = expr.downcast_ref::<BinaryExpr>() {
+        let (op, bytes) = if is_column_ref(bin.left(), projected_schema) {
+            (*bin.op(), extract_string_bytes(bin.right())?)
+        } else if is_column_ref(bin.right(), projected_schema) {
+            let flipped = match bin.op() {
+                Operator::Eq => Operator::Eq,
+                Operator::NotEq => Operator::NotEq,
+                Operator::Lt => Operator::Gt,
+                Operator::LtEq => Operator::GtEq,
+                Operator::Gt => Operator::Lt,
+                Operator::GtEq => Operator::LtEq,
+                _ => return None,
+            };
+            (flipped, extract_string_bytes(bin.left())?)
+        } else {
+            return None;
+        };
+        return match op {
+            Operator::Eq => Some(CompressedStringPredicate::Eq(bytes)),
+            Operator::NotEq => Some(CompressedStringPredicate::Ne(bytes)),
+            Operator::Lt => Some(CompressedStringPredicate::Lt(bytes)),
+            Operator::LtEq => Some(CompressedStringPredicate::Le(bytes)),
+            Operator::Gt => Some(CompressedStringPredicate::Gt(bytes)),
+            Operator::GtEq => Some(CompressedStringPredicate::Ge(bytes)),
+            Operator::LikeMatch => Some(CompressedStringPredicate::Like {
+                pattern: bytes,
+                case_insensitive: false,
+                negated: false,
+            }),
+            Operator::NotLikeMatch => Some(CompressedStringPredicate::Like {
+                pattern: bytes,
+                case_insensitive: false,
+                negated: true,
+            }),
+            Operator::ILikeMatch => Some(CompressedStringPredicate::Like {
+                pattern: bytes,
+                case_insensitive: true,
+                negated: false,
+            }),
+            Operator::NotILikeMatch => Some(CompressedStringPredicate::Like {
+                pattern: bytes,
+                case_insensitive: true,
+                negated: true,
+            }),
+            _ => None,
+        };
+    }
+
+    if let Some(func) = expr.downcast_ref::<ScalarFunctionExpr>() {
+        let args = func.args();
+        if args.len() == 2 && is_column_ref(&args[0], projected_schema) {
+            let needle = extract_string_bytes(&args[1])?;
+            match func.name() {
+                "contains" => {
+                    return Some(CompressedStringPredicate::Contains {
+                        needle,
+                        case_insensitive: false,
+                        negated: false,
+                    });
+                }
+                "starts_with" => {
+                    let mut pattern = Vec::with_capacity(needle.len() * 2 + 1);
+                    for &b in &needle {
+                        if b == b'%' || b == b'_' || b == b'\\' {
+                            pattern.push(b'\\');
+                        }
+                        pattern.push(b);
+                    }
+                    pattern.push(b'%');
+                    return Some(CompressedStringPredicate::Like {
+                        pattern,
+                        case_insensitive: false,
+                        negated: false,
+                    });
+                }
+                "ends_with" => {
+                    let mut pattern = Vec::with_capacity(needle.len() * 2 + 1);
+                    pattern.push(b'%');
+                    for &b in &needle {
+                        if b == b'%' || b == b'_' || b == b'\\' {
+                            pattern.push(b'\\');
+                        }
+                        pattern.push(b);
+                    }
+                    return Some(CompressedStringPredicate::Like {
+                        pattern,
+                        case_insensitive: false,
+                        negated: false,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    None
 }
 
 /// A candidate expression for creating a `RowFilter`.
@@ -416,6 +690,27 @@ pub fn build_row_filter(
     reorder_predicates: bool,
     file_metrics: &ParquetFileMetrics,
 ) -> Result<Option<RowFilter>> {
+    build_row_filter_with_encoded_pushdown(
+        expr,
+        file_schema,
+        metadata,
+        reorder_predicates,
+        true,
+        file_metrics,
+    )
+}
+
+/// Like [`build_row_filter`], with explicit control over whether eligible
+/// string/binary predicates are lowered for compressed-domain Parquet page
+/// evaluation (`encoded_pushdown`).
+pub fn build_row_filter_with_encoded_pushdown(
+    expr: &Arc<dyn PhysicalExpr>,
+    file_schema: &SchemaRef,
+    metadata: &ParquetMetaData,
+    reorder_predicates: bool,
+    encoded_pushdown: bool,
+    file_metrics: &ParquetFileMetrics,
+) -> Result<Option<RowFilter>> {
     // Implemented on top of the prebuild split so there is a single place
     // that splits conjuncts, orders candidates, and wires metrics — callers
     // that build once per file go through the same code as the per-row-group
@@ -427,6 +722,7 @@ pub fn build_row_filter(
     Ok(Some(row_filter_from_prebuilt(
         &prebuilt,
         reorder_predicates,
+        encoded_pushdown,
         file_metrics,
     )))
 }
@@ -448,6 +744,9 @@ pub(crate) struct PrebuiltRowFilterCandidate {
     /// Projection mask over the parquet leaf columns needed to evaluate this
     /// predicate.
     projection_mask: ProjectionMask,
+    /// Projected Arrow schema for this predicate (used to resolve column types
+    /// when lowering compressed-domain string predicates).
+    projected_schema: SchemaRef,
     /// Precomputed sum-of-compressed-bytes for the referenced columns across
     /// all row groups in the file. Used to sort predicates when
     /// `reorder_predicates` is enabled. Stable across row groups within a
@@ -505,6 +804,7 @@ pub(crate) fn prebuild_row_filter_candidates(
             Ok(PrebuiltRowFilterCandidate {
                 physical_expr,
                 projection_mask: candidate.read_plan.projection_mask.clone(),
+                projected_schema: candidate.read_plan.projected_schema,
                 required_bytes: candidate.required_bytes,
             })
         })
@@ -520,6 +820,7 @@ pub(crate) fn prebuild_row_filter_candidates(
 pub(crate) fn row_filter_from_prebuilt(
     prebuilt: &[PrebuiltRowFilterCandidate],
     reorder_predicates: bool,
+    encoded_pushdown: bool,
     file_metrics: &ParquetFileMetrics,
 ) -> RowFilter {
     let rows_pruned = &file_metrics.pushdown_rows_pruned;
@@ -528,16 +829,37 @@ pub(crate) fn row_filter_from_prebuilt(
 
     // Clone (cheap: Arc bumps + ProjectionMask clone) into a working list we
     // can sort without disturbing the shared cache.
-    let mut ordered: Vec<&PrebuiltRowFilterCandidate> = prebuilt.iter().collect();
+    let mut ordered: Vec<(
+        &PrebuiltRowFilterCandidate,
+        Option<CompressedStringPredicate>,
+    )> = prebuilt
+        .iter()
+        .map(|c| {
+            let pred = encoded_pushdown
+                .then(|| {
+                    lower_compressed_string_predicate(
+                        &c.physical_expr,
+                        &c.projected_schema,
+                    )
+                })
+                .flatten();
+            (c, pred)
+        })
+        .collect();
     if reorder_predicates {
-        ordered.sort_unstable_by_key(|c| c.required_bytes);
+        // Prefer compressed-domain predicates ahead of uncompressed predicates
+        // (e.g. `ILIKE` before `regexp_like`) on equal-size columns.
+        ordered.sort_by_key(|(c, pred)| {
+            let prioritize_compressed = encoded_pushdown && pred.is_some();
+            (c.required_bytes, !prioritize_compressed)
+        });
     }
 
     let total = ordered.len();
     let filters: Vec<Box<dyn ArrowPredicate>> = ordered
         .into_iter()
         .enumerate()
-        .map(|(idx, candidate)| {
+        .map(|(idx, (candidate, compressed_predicate))| {
             let is_last = idx == total - 1;
             let predicate_rows_pruned = rows_pruned.clone();
             let predicate_rows_matched = if is_last {
@@ -548,13 +870,14 @@ pub(crate) fn row_filter_from_prebuilt(
             Box::new(DatafusionArrowPredicate {
                 physical_expr: Arc::clone(&candidate.physical_expr),
                 projection_mask: candidate.projection_mask.clone(),
+                compressed_predicate,
                 rows_pruned: predicate_rows_pruned,
                 rows_matched: predicate_rows_matched,
                 time: time.clone(),
             }) as Box<dyn ArrowPredicate>
         })
         .collect();
-    RowFilter::new(filters)
+    RowFilter::new(filters).with_encoded_pushdown(encoded_pushdown)
 }
 
 #[cfg(test)]
@@ -2113,5 +2436,462 @@ mod test {
         );
         assert_eq!(file_metrics.pushdown_rows_pruned.value(), 2);
         assert_eq!(file_metrics.pushdown_rows_matched.value(), 2);
+    }
+
+    #[test]
+    fn test_lower_compressed_string_predicate_operators_and_casts() {
+        fn assert_lowered(
+            expr: &Arc<dyn PhysicalExpr>,
+            schema: &Schema,
+            expected: Option<CompressedStringPredicate>,
+        ) {
+            let actual = lower_compressed_string_predicate(expr, schema);
+            assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+        }
+
+        let schema = Schema::new(vec![
+            Field::new("s", DataType::Utf8, true),
+            Field::new("sv", DataType::Utf8View, true),
+            Field::new("b", DataType::Binary, true),
+            Field::new("i", DataType::Int32, true),
+        ]);
+
+        let col_s: Arc<dyn PhysicalExpr> = Arc::new(Column::new("s", 0));
+        let col_sv: Arc<dyn PhysicalExpr> = Arc::new(Column::new("sv", 1));
+        let col_b: Arc<dyn PhysicalExpr> = Arc::new(Column::new("b", 2));
+        let col_i: Arc<dyn PhysicalExpr> = Arc::new(Column::new("i", 3));
+        let lit_abc: Arc<dyn PhysicalExpr> =
+            Arc::new(Literal::new(ScalarValue::Utf8(Some("abc".to_string()))));
+        let lit_bin: Arc<dyn PhysicalExpr> =
+            Arc::new(Literal::new(ScalarValue::Binary(Some(b"xyz".to_vec()))));
+
+        // Comparison operators (col op lit)
+        for (op, expected) in [
+            (Operator::Eq, CompressedStringPredicate::Eq(b"abc".to_vec())),
+            (
+                Operator::NotEq,
+                CompressedStringPredicate::Ne(b"abc".to_vec()),
+            ),
+            (Operator::Lt, CompressedStringPredicate::Lt(b"abc".to_vec())),
+            (
+                Operator::LtEq,
+                CompressedStringPredicate::Le(b"abc".to_vec()),
+            ),
+            (Operator::Gt, CompressedStringPredicate::Gt(b"abc".to_vec())),
+            (
+                Operator::GtEq,
+                CompressedStringPredicate::Ge(b"abc".to_vec()),
+            ),
+            (
+                Operator::LikeMatch,
+                CompressedStringPredicate::Like {
+                    pattern: b"abc".to_vec(),
+                    case_insensitive: false,
+                    negated: false,
+                },
+            ),
+            (
+                Operator::NotLikeMatch,
+                CompressedStringPredicate::Like {
+                    pattern: b"abc".to_vec(),
+                    case_insensitive: false,
+                    negated: true,
+                },
+            ),
+            (
+                Operator::ILikeMatch,
+                CompressedStringPredicate::Like {
+                    pattern: b"abc".to_vec(),
+                    case_insensitive: true,
+                    negated: false,
+                },
+            ),
+            (
+                Operator::NotILikeMatch,
+                CompressedStringPredicate::Like {
+                    pattern: b"abc".to_vec(),
+                    case_insensitive: true,
+                    negated: true,
+                },
+            ),
+        ] {
+            let expr: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+                Arc::clone(&col_s),
+                op,
+                Arc::clone(&lit_abc),
+            ));
+            assert_lowered(&expr, &schema, Some(expected));
+        }
+
+        // Flipped comparison operators (lit op col)
+        for (op, expected) in [
+            (Operator::Eq, CompressedStringPredicate::Eq(b"abc".to_vec())),
+            (
+                Operator::NotEq,
+                CompressedStringPredicate::Ne(b"abc".to_vec()),
+            ),
+            (Operator::Lt, CompressedStringPredicate::Gt(b"abc".to_vec())),
+            (
+                Operator::LtEq,
+                CompressedStringPredicate::Ge(b"abc".to_vec()),
+            ),
+            (Operator::Gt, CompressedStringPredicate::Lt(b"abc".to_vec())),
+            (
+                Operator::GtEq,
+                CompressedStringPredicate::Le(b"abc".to_vec()),
+            ),
+        ] {
+            let expr: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+                Arc::clone(&lit_abc),
+                op,
+                Arc::clone(&col_s),
+            ));
+            assert_lowered(&expr, &schema, Some(expected));
+        }
+
+        // Flipped LIKE does not lower
+        let flipped_like: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::clone(&lit_abc),
+            Operator::LikeMatch,
+            Arc::clone(&col_s),
+        ));
+        assert_lowered(&flipped_like, &schema, None);
+
+        // LikeExpr (LIKE, NOT LIKE, ILIKE, NOT ILIKE)
+        for (negated, case_insensitive) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let expr: Arc<dyn PhysicalExpr> = Arc::new(LikeExpr::new(
+                negated,
+                case_insensitive,
+                Arc::clone(&col_sv),
+                Arc::clone(&lit_abc),
+            ));
+            assert_lowered(
+                &expr,
+                &schema,
+                Some(CompressedStringPredicate::Like {
+                    pattern: b"abc".to_vec(),
+                    case_insensitive,
+                    negated,
+                }),
+            );
+        }
+
+        // IS NULL / IS NOT NULL and NotExpr
+        let is_null: Arc<dyn PhysicalExpr> =
+            Arc::new(IsNullExpr::new(Arc::clone(&col_s)));
+        assert_lowered(&is_null, &schema, Some(CompressedStringPredicate::IsNull));
+        let not_is_null: Arc<dyn PhysicalExpr> = Arc::new(NotExpr::new(is_null));
+        assert_lowered(
+            &not_is_null,
+            &schema,
+            Some(CompressedStringPredicate::IsNotNull),
+        );
+
+        let is_not_null: Arc<dyn PhysicalExpr> =
+            Arc::new(IsNotNullExpr::new(Arc::clone(&col_b)));
+        assert_lowered(
+            &is_not_null,
+            &schema,
+            Some(CompressedStringPredicate::IsNotNull),
+        );
+        let not_is_not_null: Arc<dyn PhysicalExpr> = Arc::new(NotExpr::new(is_not_null));
+        assert_lowered(
+            &not_is_not_null,
+            &schema,
+            Some(CompressedStringPredicate::IsNull),
+        );
+
+        // NotExpr on comparison
+        let lt_expr: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::clone(&col_s),
+            Operator::Lt,
+            Arc::clone(&lit_abc),
+        ));
+        let not_lt: Arc<dyn PhysicalExpr> = Arc::new(NotExpr::new(lt_expr));
+        assert_lowered(
+            &not_lt,
+            &schema,
+            Some(CompressedStringPredicate::Ge(b"abc".to_vec())),
+        );
+
+        // InListExpr: valid IN / NOT IN, NULL bailout, empty bailout
+        let in_expr = datafusion_physical_expr::expressions::in_list(
+            Arc::clone(&col_s),
+            vec![
+                Arc::new(Literal::new(ScalarValue::Utf8(Some("a".to_string())))),
+                Arc::new(Literal::new(ScalarValue::Utf8View(Some("b".to_string())))),
+            ],
+            &false,
+            &schema,
+        )
+        .unwrap();
+        assert_lowered(
+            &in_expr,
+            &schema,
+            Some(CompressedStringPredicate::In {
+                values: vec![b"a".to_vec(), b"b".to_vec()],
+                negated: false,
+            }),
+        );
+        let not_in_via_not: Arc<dyn PhysicalExpr> = Arc::new(NotExpr::new(in_expr));
+        assert_lowered(
+            &not_in_via_not,
+            &schema,
+            Some(CompressedStringPredicate::In {
+                values: vec![b"a".to_vec(), b"b".to_vec()],
+                negated: true,
+            }),
+        );
+
+        let in_with_null = datafusion_physical_expr::expressions::in_list(
+            Arc::clone(&col_s),
+            vec![
+                Arc::new(Literal::new(ScalarValue::Utf8(Some("a".to_string())))),
+                Arc::new(Literal::new(ScalarValue::Utf8(None))),
+            ],
+            &true,
+            &schema,
+        )
+        .unwrap();
+        assert_lowered(&in_with_null, &schema, None);
+
+        let empty_in = datafusion_physical_expr::expressions::in_list(
+            Arc::clone(&col_s),
+            vec![],
+            &false,
+            &schema,
+        )
+        .unwrap();
+        assert_lowered(&empty_in, &schema, None);
+
+        // Scalar functions: contains, starts_with, ends_with (with wildcard escaping)
+        let contains_expr = logical2physical(
+            &datafusion_functions::string::contains().call(vec![col("s"), lit("err")]),
+            &schema,
+        );
+        assert_lowered(
+            &contains_expr,
+            &schema,
+            Some(CompressedStringPredicate::Contains {
+                needle: b"err".to_vec(),
+                case_insensitive: false,
+                negated: false,
+            }),
+        );
+        let not_contains: Arc<dyn PhysicalExpr> = Arc::new(NotExpr::new(contains_expr));
+        assert_lowered(
+            &not_contains,
+            &schema,
+            Some(CompressedStringPredicate::Contains {
+                needle: b"err".to_vec(),
+                case_insensitive: false,
+                negated: true,
+            }),
+        );
+
+        let starts_with_expr = logical2physical(
+            &datafusion_functions::string::starts_with()
+                .call(vec![col("s"), lit("a%b_c\\")]),
+            &schema,
+        );
+        assert_lowered(
+            &starts_with_expr,
+            &schema,
+            Some(CompressedStringPredicate::Like {
+                pattern: b"a\\%b\\_c\\\\%".to_vec(),
+                case_insensitive: false,
+                negated: false,
+            }),
+        );
+
+        let ends_with_expr = logical2physical(
+            &datafusion_functions::string::ends_with().call(vec![col("s"), lit("x%y_z")]),
+            &schema,
+        );
+        assert_lowered(
+            &ends_with_expr,
+            &schema,
+            Some(CompressedStringPredicate::Like {
+                pattern: b"%x\\%y\\_z".to_vec(),
+                case_insensitive: false,
+                negated: false,
+            }),
+        );
+
+        // Lossless casts: Utf8 -> Utf8View, Utf8 -> Binary, Binary -> LargeBinary
+        let cast_utf8_to_view: Arc<dyn PhysicalExpr> =
+            Arc::new(CastExpr::new(Arc::clone(&col_s), DataType::Utf8View, None));
+        let cast_eq: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            cast_utf8_to_view,
+            Operator::Eq,
+            Arc::clone(&lit_abc),
+        ));
+        assert_lowered(
+            &cast_eq,
+            &schema,
+            Some(CompressedStringPredicate::Eq(b"abc".to_vec())),
+        );
+
+        let cast_utf8_to_bin: Arc<dyn PhysicalExpr> =
+            Arc::new(CastExpr::new(Arc::clone(&col_s), DataType::Binary, None));
+        let cast_bin_eq: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            cast_utf8_to_bin,
+            Operator::Eq,
+            Arc::clone(&lit_bin),
+        ));
+        assert_lowered(
+            &cast_bin_eq,
+            &schema,
+            Some(CompressedStringPredicate::Eq(b"xyz".to_vec())),
+        );
+
+        let cast_bin_to_large: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
+            Arc::clone(&col_b),
+            DataType::LargeBinary,
+            None,
+        ));
+        let cast_large_bin_eq: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            cast_bin_to_large,
+            Operator::Eq,
+            Arc::clone(&lit_bin),
+        ));
+        assert_lowered(
+            &cast_large_bin_eq,
+            &schema,
+            Some(CompressedStringPredicate::Eq(b"xyz".to_vec())),
+        );
+
+        // Non-lossless cast (Binary -> Utf8) and non-string column (Int32) must bail out
+        let cast_bin_to_utf8: Arc<dyn PhysicalExpr> =
+            Arc::new(CastExpr::new(Arc::clone(&col_b), DataType::Utf8, None));
+        let cast_bin_to_utf8_eq: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            cast_bin_to_utf8,
+            Operator::Eq,
+            Arc::clone(&lit_abc),
+        ));
+        assert_lowered(&cast_bin_to_utf8_eq, &schema, None);
+
+        let int_eq: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::clone(&col_i),
+            Operator::Eq,
+            Arc::new(Literal::new(ScalarValue::Int32(Some(42)))),
+        ));
+        assert_lowered(&int_eq, &schema, None);
+
+        let cast_int_to_utf8: Arc<dyn PhysicalExpr> =
+            Arc::new(CastExpr::new(Arc::clone(&col_i), DataType::Utf8, None));
+        let cast_int_eq: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            cast_int_to_utf8,
+            Operator::Eq,
+            Arc::clone(&lit_abc),
+        ));
+        assert_lowered(&cast_int_eq, &schema, None);
+    }
+
+    #[test]
+    fn test_encoded_pushdown_option_and_prioritize_compressed_ordering() {
+        // Default ParquetOptions enables encoded_pushdown.
+        let mut opts = datafusion_common::config::ParquetOptions::default();
+        assert!(opts.encoded_pushdown);
+        opts.encoded_pushdown = false;
+        assert!(!opts.encoded_pushdown);
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Int32, false),
+            Field::new("body", DataType::Utf8, false),
+        ]));
+
+        let n = 64usize;
+        let ts = Int32Array::from_iter_values(0..n as i32);
+        let body_vals: Vec<String> = (0..n)
+            .map(|i| {
+                format!(
+                    "unique log body message #{i:04} with distinct payload to exceed ts compressed size"
+                )
+            })
+            .collect();
+        let body = StringArray::from(body_vals);
+        let batch =
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(ts), Arc::new(body)])
+                .unwrap();
+
+        let file = NamedTempFile::new().expect("temp file");
+        let mut writer =
+            ArrowWriter::try_new(file.reopen().unwrap(), Arc::clone(&schema), None)
+                .expect("writer");
+        writer.write(&batch).expect("write batch");
+        writer.close().expect("close writer");
+
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file.reopen().unwrap())
+            .expect("reader builder");
+        let metadata = reader.metadata().clone();
+        let file_schema = reader.schema().clone();
+
+        // Put `ts >= 0` first, then the uncompressed predicate (`body = body`)
+        // BEFORE the compressed-lowerable predicate (`body = 'foo'`) on the same column.
+        let expr = col("ts")
+            .gt_eq(lit(0i32))
+            .and(col("body").eq(col("body")))
+            .and(col("body").eq(lit("foo")));
+        let phys = logical2physical(&expr, &file_schema);
+        let prebuilt = prebuild_row_filter_candidates(&phys, &file_schema, &metadata)
+            .unwrap()
+            .unwrap();
+
+        let metrics = ExecutionPlanMetricsSet::new();
+        let file_metrics = ParquetFileMetrics::new(0, "order_test.parquet", &metrics);
+
+        // reorder_predicates = true, encoded_pushdown = true:
+        // `ts >= 0` (smallest, not compressed) runs first, then `body = 'foo'`
+        // (compressed-domain prioritized ahead of `body = body` on equal-size column),
+        // then `body = body` (not compressed).
+        let rf_reordered_enabled =
+            row_filter_from_prebuilt(&prebuilt, true, true, &file_metrics);
+        let flags_reordered_enabled: Vec<bool> = rf_reordered_enabled
+            .predicates()
+            .iter()
+            .map(|p| p.compressed_string_predicate().is_some())
+            .collect();
+        assert_eq!(flags_reordered_enabled, vec![false, true, false]);
+
+        // reorder_predicates = false, encoded_pushdown = true:
+        // Preserves original query order: `ts >= 0`, `body = body`, `body = 'foo'`.
+        let rf_unordered_enabled =
+            row_filter_from_prebuilt(&prebuilt, false, true, &file_metrics);
+        let flags_unordered_enabled: Vec<bool> = rf_unordered_enabled
+            .predicates()
+            .iter()
+            .map(|p| p.compressed_string_predicate().is_some())
+            .collect();
+        assert_eq!(flags_unordered_enabled, vec![false, false, true]);
+
+        // encoded_pushdown = false: no predicate is lowered to compressed-domain.
+        let rf_disabled = row_filter_from_prebuilt(&prebuilt, true, false, &file_metrics);
+        let flags_disabled: Vec<bool> = rf_disabled
+            .predicates()
+            .iter()
+            .map(|p| p.compressed_string_predicate().is_some())
+            .collect();
+        assert_eq!(flags_disabled, vec![false, false, false]);
+
+        // Also verify public helper `build_row_filter_with_encoded_pushdown`.
+        let rf_pub_disabled = build_row_filter_with_encoded_pushdown(
+            &phys,
+            &file_schema,
+            &metadata,
+            true,
+            false,
+            &file_metrics,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            rf_pub_disabled
+                .predicates()
+                .iter()
+                .all(|p| p.compressed_string_predicate().is_none())
+        );
     }
 }

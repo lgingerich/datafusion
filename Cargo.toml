@@ -413,3 +413,23 @@ incremental = false
 [profile.ci-bench]
 inherits = "ci"
 opt-level = 1
+
+[patch.crates-io]
+arrow = { git = "https://github.com/lgingerich/arrow-rs.git", branch = "frse-encoding" }
+arrow-arith = { git = "https://github.com/lgingerich/arrow-rs.git", branch = "frse-encoding" }
+arrow-array = { git = "https://github.com/lgingerich/arrow-rs.git", branch = "frse-encoding" }
+arrow-avro = { git = "https://github.com/lgingerich/arrow-rs.git", branch = "frse-encoding" }
+arrow-buffer = { git = "https://github.com/lgingerich/arrow-rs.git", branch = "frse-encoding" }
+arrow-cast = { git = "https://github.com/lgingerich/arrow-rs.git", branch = "frse-encoding" }
+arrow-cmp = { git = "https://github.com/lgingerich/arrow-rs.git", branch = "frse-encoding" }
+arrow-csv = { git = "https://github.com/lgingerich/arrow-rs.git", branch = "frse-encoding" }
+arrow-data = { git = "https://github.com/lgingerich/arrow-rs.git", branch = "frse-encoding" }
+arrow-flight = { git = "https://github.com/lgingerich/arrow-rs.git", branch = "frse-encoding" }
+arrow-ipc = { git = "https://github.com/lgingerich/arrow-rs.git", branch = "frse-encoding" }
+arrow-json = { git = "https://github.com/lgingerich/arrow-rs.git", branch = "frse-encoding" }
+arrow-ord = { git = "https://github.com/lgingerich/arrow-rs.git", branch = "frse-encoding" }
+arrow-row = { git = "https://github.com/lgingerich/arrow-rs.git", branch = "frse-encoding" }
+arrow-schema = { git = "https://github.com/lgingerich/arrow-rs.git", branch = "frse-encoding" }
+arrow-select = { git = "https://github.com/lgingerich/arrow-rs.git", branch = "frse-encoding" }
+arrow-string = { git = "https://github.com/lgingerich/arrow-rs.git", branch = "frse-encoding" }
+parquet = { git = "https://github.com/lgingerich/arrow-rs.git", branch = "frse-encoding" }
