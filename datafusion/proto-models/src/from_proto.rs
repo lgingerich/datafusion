@@ -366,7 +366,7 @@ impl TryFrom<&ParquetOptionsProto> for ParquetOptions {
                 .transpose()?,
             pushdown_filters: proto.pushdown_filters,
             reorder_filters: proto.reorder_filters,
-            encoded_pushdown: proto.encoded_pushdown,
+            encoded_pushdown: proto.encoded_pushdown.unwrap_or(true),
             force_filter_selections: proto.force_filter_selections,
             enable_exact_reverse_scan: proto.enable_exact_reverse_scan,
             data_pagesize_limit: to_usize(

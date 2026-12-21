@@ -812,7 +812,7 @@ impl From<&ParquetFormatFactory> for protobuf::TableParquetOptions {
             }),
             pushdown_filters: global_options.global.pushdown_filters,
             reorder_filters: global_options.global.reorder_filters,
-            encoded_pushdown: global_options.global.encoded_pushdown,
+            encoded_pushdown: Some(global_options.global.encoded_pushdown),
             force_filter_selections: global_options.global.force_filter_selections,
             enable_exact_reverse_scan: global_options.global.enable_exact_reverse_scan,
             data_pagesize_limit: global_options.global.data_pagesize_limit as u64,

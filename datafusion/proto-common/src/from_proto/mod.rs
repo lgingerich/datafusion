@@ -1193,7 +1193,7 @@ impl TryFrom<&protobuf::ParquetOptions> for ParquetOptions {
                 .transpose()?,
             pushdown_filters: value.pushdown_filters,
             reorder_filters: value.reorder_filters,
-            encoded_pushdown: value.encoded_pushdown,
+            encoded_pushdown: value.encoded_pushdown.unwrap_or(true),
             force_filter_selections: value.force_filter_selections,
             enable_exact_reverse_scan: value.enable_exact_reverse_scan,
             data_pagesize_limit: to_usize(

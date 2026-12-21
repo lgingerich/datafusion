@@ -6482,7 +6482,7 @@ impl serde::Serialize for ParquetOptions {
         if self.reorder_filters {
             len += 1;
         }
-        if self.encoded_pushdown {
+        if self.encoded_pushdown.is_some() {
             len += 1;
         }
         if self.force_filter_selections {
@@ -6606,8 +6606,8 @@ impl serde::Serialize for ParquetOptions {
         if self.reorder_filters {
             struct_ser.serialize_field("reorderFilters", &self.reorder_filters)?;
         }
-        if self.encoded_pushdown {
-            struct_ser.serialize_field("encodedPushdown", &self.encoded_pushdown)?;
+        if let Some(v) = self.encoded_pushdown.as_ref() {
+            struct_ser.serialize_field("encodedPushdown", v)?;
         }
         if self.force_filter_selections {
             struct_ser.serialize_field("forceFilterSelections", &self.force_filter_selections)?;
@@ -7086,7 +7086,7 @@ impl<'de> serde::Deserialize<'de> for ParquetOptions {
                             if encoded_pushdown__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("encodedPushdown"));
                             }
-                            encoded_pushdown__ = Some(map_.next_value()?);
+                            encoded_pushdown__ = map_.next_value()?;
                         }
                         GeneratedField::ForceFilterSelections => {
                             if force_filter_selections__.is_some() {
@@ -7322,7 +7322,7 @@ impl<'de> serde::Deserialize<'de> for ParquetOptions {
                     skip_metadata: skip_metadata__.unwrap_or_default(),
                     pushdown_filters: pushdown_filters__.unwrap_or_default(),
                     reorder_filters: reorder_filters__.unwrap_or_default(),
-                    encoded_pushdown: encoded_pushdown__.unwrap_or_default(),
+                    encoded_pushdown: encoded_pushdown__,
                     force_filter_selections: force_filter_selections__.unwrap_or_default(),
                     enable_exact_reverse_scan: enable_exact_reverse_scan__.unwrap_or_default(),
                     data_pagesize_limit: data_pagesize_limit__.unwrap_or_default(),

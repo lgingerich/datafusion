@@ -68,6 +68,9 @@ use datafusion_common::cast::as_boolean_array;
 use datafusion_common::tree_node::TreeNode;
 use datafusion_common::{Result, ScalarValue};
 use datafusion_expr::Operator;
+use datafusion_functions::string::contains::ContainsFunc;
+use datafusion_functions::string::ends_with::EndsWithFunc;
+use datafusion_functions::string::starts_with::StartsWithFunc;
 use datafusion_physical_expr::expressions::{
     BinaryExpr, CastExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, LikeExpr,
     Literal, NotExpr,
@@ -107,7 +110,7 @@ pub(crate) struct DatafusionArrowPredicate {
     /// expression
     projection_mask: ProjectionMask,
     /// Optional lowered compressed-domain string predicate for encoded pushdown.
-    compressed_predicate: Option<CompressedStringPredicate>,
+    compressed_predicate: Option<Arc<CompressedStringPredicate>>,
     /// how many rows were filtered out by this predicate
     rows_pruned: metrics::Count,
     /// how many rows passed this predicate
@@ -134,7 +137,8 @@ impl DatafusionArrowPredicate {
         let compressed_predicate = lower_compressed_string_predicate(
             &physical_expr,
             &candidate.read_plan.projected_schema,
-        );
+        )
+        .map(Arc::new);
 
         Ok(Self {
             physical_expr,
@@ -153,7 +157,7 @@ impl ArrowPredicate for DatafusionArrowPredicate {
     }
 
     fn compressed_string_predicate(&self) -> Option<&CompressedStringPredicate> {
-        self.compressed_predicate.as_ref()
+        self.compressed_predicate.as_deref()
     }
 
     fn evaluate(&mut self, batch: RecordBatch) -> ArrowResult<BooleanArray> {
@@ -238,6 +242,10 @@ fn is_column_ref(expr: &Arc<dyn PhysicalExpr>, projected_schema: &Schema) -> boo
     resolve_string_column_type(expr, projected_schema).is_some()
 }
 
+fn is_utf8_column_ref(expr: &Arc<dyn PhysicalExpr>, projected_schema: &Schema) -> bool {
+    resolve_string_column_type(expr, projected_schema).is_some_and(is_utf8_type)
+}
+
 fn extract_string_bytes(expr: &Arc<dyn PhysicalExpr>) -> Option<Vec<u8>> {
     let lit = expr.downcast_ref::<Literal>()?;
     match lit.value() {
@@ -315,7 +323,7 @@ fn lower_compressed_string_predicate(
     }
 
     if let Some(like) = expr.downcast_ref::<LikeExpr>() {
-        if !is_column_ref(like.expr(), projected_schema) {
+        if !is_utf8_column_ref(like.expr(), projected_schema) {
             return None;
         }
         let pattern = extract_string_bytes(like.pattern())?;
@@ -342,22 +350,22 @@ fn lower_compressed_string_predicate(
     }
 
     if let Some(bin) = expr.downcast_ref::<BinaryExpr>() {
-        let (op, bytes) = if is_column_ref(bin.left(), projected_schema) {
-            (*bin.op(), extract_string_bytes(bin.right())?)
-        } else if is_column_ref(bin.right(), projected_schema) {
-            let flipped = match bin.op() {
-                Operator::Eq => Operator::Eq,
-                Operator::NotEq => Operator::NotEq,
-                Operator::Lt => Operator::Gt,
-                Operator::LtEq => Operator::GtEq,
-                Operator::Gt => Operator::Lt,
-                Operator::GtEq => Operator::LtEq,
-                _ => return None,
+        let (col_dt, op, bytes) =
+            if let Some(dt) = resolve_string_column_type(bin.left(), projected_schema) {
+                (dt, *bin.op(), extract_string_bytes(bin.right())?)
+            } else {
+                let dt = resolve_string_column_type(bin.right(), projected_schema)?;
+                let flipped = match bin.op() {
+                    Operator::Eq => Operator::Eq,
+                    Operator::NotEq => Operator::NotEq,
+                    Operator::Lt => Operator::Gt,
+                    Operator::LtEq => Operator::GtEq,
+                    Operator::Gt => Operator::Lt,
+                    Operator::GtEq => Operator::LtEq,
+                    _ => return None,
+                };
+                (dt, flipped, extract_string_bytes(bin.left())?)
             };
-            (flipped, extract_string_bytes(bin.left())?)
-        } else {
-            return None;
-        };
         return match op {
             Operator::Eq => Some(CompressedStringPredicate::Eq(bytes)),
             Operator::NotEq => Some(CompressedStringPredicate::Ne(bytes)),
@@ -365,73 +373,86 @@ fn lower_compressed_string_predicate(
             Operator::LtEq => Some(CompressedStringPredicate::Le(bytes)),
             Operator::Gt => Some(CompressedStringPredicate::Gt(bytes)),
             Operator::GtEq => Some(CompressedStringPredicate::Ge(bytes)),
-            Operator::LikeMatch => Some(CompressedStringPredicate::Like {
-                pattern: bytes,
-                case_insensitive: false,
-                negated: false,
-            }),
-            Operator::NotLikeMatch => Some(CompressedStringPredicate::Like {
-                pattern: bytes,
-                case_insensitive: false,
-                negated: true,
-            }),
-            Operator::ILikeMatch => Some(CompressedStringPredicate::Like {
-                pattern: bytes,
-                case_insensitive: true,
-                negated: false,
-            }),
-            Operator::NotILikeMatch => Some(CompressedStringPredicate::Like {
-                pattern: bytes,
-                case_insensitive: true,
-                negated: true,
-            }),
+            Operator::LikeMatch if is_utf8_type(col_dt) => {
+                Some(CompressedStringPredicate::Like {
+                    pattern: bytes,
+                    case_insensitive: false,
+                    negated: false,
+                })
+            }
+            Operator::NotLikeMatch if is_utf8_type(col_dt) => {
+                Some(CompressedStringPredicate::Like {
+                    pattern: bytes,
+                    case_insensitive: false,
+                    negated: true,
+                })
+            }
+            Operator::ILikeMatch if is_utf8_type(col_dt) => {
+                Some(CompressedStringPredicate::Like {
+                    pattern: bytes,
+                    case_insensitive: true,
+                    negated: false,
+                })
+            }
+            Operator::NotILikeMatch if is_utf8_type(col_dt) => {
+                Some(CompressedStringPredicate::Like {
+                    pattern: bytes,
+                    case_insensitive: true,
+                    negated: true,
+                })
+            }
             _ => None,
         };
     }
 
     if let Some(func) = expr.downcast_ref::<ScalarFunctionExpr>() {
         let args = func.args();
-        if args.len() == 2 && is_column_ref(&args[0], projected_schema) {
-            let needle = extract_string_bytes(&args[1])?;
-            match func.name() {
-                "contains" => {
-                    return Some(CompressedStringPredicate::Contains {
-                        needle,
-                        case_insensitive: false,
-                        negated: false,
-                    });
-                }
-                "starts_with" => {
-                    let mut pattern = Vec::with_capacity(needle.len() * 2 + 1);
-                    for &b in &needle {
-                        if b == b'%' || b == b'_' || b == b'\\' {
-                            pattern.push(b'\\');
-                        }
-                        pattern.push(b);
+        if args.len() == 2 && is_utf8_column_ref(&args[0], projected_schema) {
+            if ScalarFunctionExpr::try_downcast_func::<ContainsFunc>(expr.as_ref())
+                .is_some()
+            {
+                let needle = extract_string_bytes(&args[1])?;
+                return Some(CompressedStringPredicate::Contains {
+                    needle,
+                    case_insensitive: false,
+                    negated: false,
+                });
+            }
+            if ScalarFunctionExpr::try_downcast_func::<StartsWithFunc>(expr.as_ref())
+                .is_some()
+            {
+                let needle = extract_string_bytes(&args[1])?;
+                let mut pattern = Vec::with_capacity(needle.len() * 2 + 1);
+                for &b in &needle {
+                    if b == b'%' || b == b'_' || b == b'\\' {
+                        pattern.push(b'\\');
                     }
-                    pattern.push(b'%');
-                    return Some(CompressedStringPredicate::Like {
-                        pattern,
-                        case_insensitive: false,
-                        negated: false,
-                    });
+                    pattern.push(b);
                 }
-                "ends_with" => {
-                    let mut pattern = Vec::with_capacity(needle.len() * 2 + 1);
-                    pattern.push(b'%');
-                    for &b in &needle {
-                        if b == b'%' || b == b'_' || b == b'\\' {
-                            pattern.push(b'\\');
-                        }
-                        pattern.push(b);
+                pattern.push(b'%');
+                return Some(CompressedStringPredicate::Like {
+                    pattern,
+                    case_insensitive: false,
+                    negated: false,
+                });
+            }
+            if ScalarFunctionExpr::try_downcast_func::<EndsWithFunc>(expr.as_ref())
+                .is_some()
+            {
+                let needle = extract_string_bytes(&args[1])?;
+                let mut pattern = Vec::with_capacity(needle.len() * 2 + 1);
+                pattern.push(b'%');
+                for &b in &needle {
+                    if b == b'%' || b == b'_' || b == b'\\' {
+                        pattern.push(b'\\');
                     }
-                    return Some(CompressedStringPredicate::Like {
-                        pattern,
-                        case_insensitive: false,
-                        negated: false,
-                    });
+                    pattern.push(b);
                 }
-                _ => {}
+                return Some(CompressedStringPredicate::Like {
+                    pattern,
+                    case_insensitive: false,
+                    negated: false,
+                });
             }
         }
     }
@@ -744,9 +765,10 @@ pub(crate) struct PrebuiltRowFilterCandidate {
     /// Projection mask over the parquet leaf columns needed to evaluate this
     /// predicate.
     projection_mask: ProjectionMask,
-    /// Projected Arrow schema for this predicate (used to resolve column types
-    /// when lowering compressed-domain string predicates).
-    projected_schema: SchemaRef,
+    /// Optional lowered compressed-domain string predicate computed once per
+    /// file so per-row-group `RowFilter` rebuilds do no expression walks or
+    /// allocations.
+    compressed_predicate: Option<Arc<CompressedStringPredicate>>,
     /// Precomputed sum-of-compressed-bytes for the referenced columns across
     /// all row groups in the file. Used to sort predicates when
     /// `reorder_predicates` is enabled. Stable across row groups within a
@@ -801,10 +823,15 @@ pub(crate) fn prebuild_row_filter_candidates(
                 Arc::clone(&candidate.expr),
                 &candidate.read_plan.projected_schema,
             )?;
+            let compressed_predicate = lower_compressed_string_predicate(
+                &physical_expr,
+                &candidate.read_plan.projected_schema,
+            )
+            .map(Arc::new);
             Ok(PrebuiltRowFilterCandidate {
                 physical_expr,
                 projection_mask: candidate.read_plan.projection_mask.clone(),
-                projected_schema: candidate.read_plan.projected_schema,
+                compressed_predicate,
                 required_bytes: candidate.required_bytes,
             })
         })
@@ -829,28 +856,13 @@ pub(crate) fn row_filter_from_prebuilt(
 
     // Clone (cheap: Arc bumps + ProjectionMask clone) into a working list we
     // can sort without disturbing the shared cache.
-    let mut ordered: Vec<(
-        &PrebuiltRowFilterCandidate,
-        Option<CompressedStringPredicate>,
-    )> = prebuilt
-        .iter()
-        .map(|c| {
-            let pred = encoded_pushdown
-                .then(|| {
-                    lower_compressed_string_predicate(
-                        &c.physical_expr,
-                        &c.projected_schema,
-                    )
-                })
-                .flatten();
-            (c, pred)
-        })
-        .collect();
+    let mut ordered: Vec<&PrebuiltRowFilterCandidate> = prebuilt.iter().collect();
     if reorder_predicates {
         // Prefer compressed-domain predicates ahead of uncompressed predicates
         // (e.g. `ILIKE` before `regexp_like`) on equal-size columns.
-        ordered.sort_by_key(|(c, pred)| {
-            let prioritize_compressed = encoded_pushdown && pred.is_some();
+        ordered.sort_by_key(|c| {
+            let prioritize_compressed =
+                encoded_pushdown && c.compressed_predicate.is_some();
             (c.required_bytes, !prioritize_compressed)
         });
     }
@@ -859,7 +871,7 @@ pub(crate) fn row_filter_from_prebuilt(
     let filters: Vec<Box<dyn ArrowPredicate>> = ordered
         .into_iter()
         .enumerate()
-        .map(|(idx, (candidate, compressed_predicate))| {
+        .map(|(idx, candidate)| {
             let is_last = idx == total - 1;
             let predicate_rows_pruned = rows_pruned.clone();
             let predicate_rows_matched = if is_last {
@@ -867,6 +879,9 @@ pub(crate) fn row_filter_from_prebuilt(
             } else {
                 metrics::Count::new()
             };
+            let compressed_predicate = encoded_pushdown
+                .then(|| candidate.compressed_predicate.clone())
+                .flatten();
             Box::new(DatafusionArrowPredicate {
                 physical_expr: Arc::clone(&candidate.physical_expr),
                 projection_mask: candidate.projection_mask.clone(),
@@ -2788,6 +2803,36 @@ mod test {
             Arc::clone(&lit_abc),
         ));
         assert_lowered(&cast_int_eq, &schema, None);
+
+        // LIKE on Binary column must bail out (UTF-8 only)
+        let bin_like: Arc<dyn PhysicalExpr> = Arc::new(LikeExpr::new(
+            false,
+            false,
+            Arc::clone(&col_b),
+            Arc::clone(&lit_abc),
+        ));
+        assert_lowered(&bin_like, &schema, None);
+
+        let bin_like_op: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::clone(&col_b),
+            Operator::LikeMatch,
+            Arc::clone(&lit_abc),
+        ));
+        assert_lowered(&bin_like_op, &schema, None);
+
+        // User-defined UDF named "contains" must NOT be hijacked as built-in ContainsFunc
+        let custom_contains_udf = datafusion_expr::create_udf(
+            "contains",
+            vec![DataType::Utf8, DataType::Utf8],
+            DataType::Boolean,
+            datafusion_expr::Volatility::Immutable,
+            Arc::new(|_| unreachable!("not evaluated")),
+        );
+        let custom_contains_expr = logical2physical(
+            &custom_contains_udf.call(vec![col("s"), lit("err")]),
+            &schema,
+        );
+        assert_lowered(&custom_contains_expr, &schema, None);
     }
 
     #[test]

@@ -2600,13 +2600,6 @@ mod test {
             self
         }
 
-        /// Enable or disable compressed-domain predicate pushdown.
-        #[expect(dead_code)]
-        fn with_encoded_pushdown(mut self, enable: bool) -> Self {
-            self.encoded_pushdown = enable;
-            self
-        }
-
         /// Enable row group stats pruning.
         fn with_row_group_stats_pruning(mut self, enable: bool) -> Self {
             self.enable_row_group_stats_pruning = enable;
